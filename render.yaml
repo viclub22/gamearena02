@@ -1,0 +1,25 @@
+# Render.com Blueprint. Database Turso (free SQL) me rehta hai, isliye Render par disk ki zarurat nahi.
+services:
+  - type: web
+    name: gamearena
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_EMAIL
+        value: admin@gamearena.in
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_TOKEN
+        sync: false
+      - key: BASE_URL
+        sync: false
+      - key: ADMIN_HOST
+        sync: false
