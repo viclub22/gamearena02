@@ -11,6 +11,7 @@ const crypto = require('crypto');
 const nodemailer = require('nodemailer');
 
 const PORT = process.env.PORT || 3000;
+const FREE_MODE = process.env.FREE_MODE === '1'; // free e-sports community: na deposit, na withdrawal, na entry fee, na coins
 const DB_FILE = process.env.DB_FILE || path.join(__dirname, 'data.db');
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'admin@gamearena.in').toLowerCase();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
@@ -57,6 +58,7 @@ CREATE TABLE IF NOT EXISTS ticket_msgs(id INTEGER PRIMARY KEY, ticket_id INTEGER
 `);
 for (const c of ['blocked INTEGER DEFAULT 0', 'verified INTEGER DEFAULT 1', 'vtok TEXT', 'vexp INTEGER', 'rtok TEXT', 'rexp INTEGER']) { try { await db.exec('ALTER TABLE users ADD COLUMN ' + c); } catch (e) { /* already there */ } }
 await db.exec('CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts INTEGER, action TEXT, detail TEXT)');
+  await db.exec('CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)');
   try { await db.exec('ALTER TABLE audit ADD COLUMN actor TEXT'); } catch (e) { /* already there */ }
   try { await db.exec('ALTER TABLE joins ADD COLUMN added INTEGER DEFAULT 0'); } catch (e) { /* already there */ }
   try { await db.exec('ALTER TABLE joins ADD COLUMN match_id INTEGER'); } catch (e) { /* already there */ }
@@ -79,7 +81,7 @@ DROP TABLE joins; ALTER TABLE joins_new RENAME TO joins;`);
     }
   }
 for (const [t, c] of [['pms', "type TEXT DEFAULT 'upi'"], ['pms', 'holder TEXT'], ['pms', 'acc TEXT'], ['pms', 'ifsc TEXT'], ['pms', 'bank TEXT'], ['pms', 'active INTEGER DEFAULT 1'],
-  ['deposits', 'mid INTEGER'], ['deposits', 'mode TEXT'], ['deposits', 'done INTEGER'], ['withdrawals', 'mode TEXT'], ['withdrawals', 'channel INTEGER'], ['withdrawals', 'done INTEGER']]) {
+  ['deposits', 'mid INTEGER'], ['deposits', 'req INTEGER'], ['deposits', 'note TEXT'], ['deposits', 'mode TEXT'], ['deposits', 'done INTEGER'], ['withdrawals', 'mode TEXT'], ['withdrawals', 'channel INTEGER'], ['withdrawals', 'done INTEGER']]) {
   try { await db.exec('ALTER TABLE ' + t + ' ADD COLUMN ' + c); } catch (e) { /* already there */ }
 }
 if (!(await db.prepare('SELECT COUNT(*) n FROM faq').get()).n) { // bot ke shuruati jawab (admin badal sakta hai)
@@ -123,7 +125,7 @@ const image = v => { const s = String(v || ''); if (!s) return ''; if (!/^data:i
 const addTx = async (uid, text, amount) => (await db.prepare('INSERT INTO txs(user_id,text,amount,ts) VALUES(?,?,?,?)').run(uid, text, amount, Date.now()));
 const credit = async (uid, amt) => (await db.prepare('UPDATE users SET coins=coins+? WHERE id=?').run(amt, uid));
 const size = m => parseInt(m, 10);
-const MATCH_SQL = 'SELECT m.id,m.contest_id,m.st,m.rid,m.rpw,m.rounds,m.cur,m.rw,m.win,m.created,c.game,c.mode,c.fee,c.prize,c.time FROM matches m JOIN contests c ON c.id=m.contest_id';
+const MATCH_SQL = 'SELECT m.id,m.contest_id,m.st,m.rid,m.rpw,m.rounds,m.cur,m.rw,m.win,m.created,c.game,c.mode,' + (FREE_MODE ? '0' : 'c.fee') + ' AS fee,c.prize,c.time FROM matches m JOIN contests c ON c.id=m.contest_id';
 const matchRow = r => ({ id: r.id, c: r.contest_id, st: r.st, rid: r.rid, rpw: r.rpw, rounds: r.rounds, cur: r.cur, rw: JSON.parse(r.rw), win: r.win, ts: r.created, game: r.game, mode: r.mode, fee: r.fee, prize: r.prize, time: r.time });
 const getMatch = async id => { const r = await db.prepare(MATCH_SQL + ' WHERE m.id=?').get(id); if (!r) bad('Match nahi mila', 404); return r; };
 const countIn = async mid => (await db.prepare('SELECT COUNT(*) n FROM joins WHERE match_id=?').get(mid)).n;
@@ -133,7 +135,7 @@ async function contestList(onlyActive) { // contest + unke matches ke aankde
   const fill = await db.prepare("SELECT m.contest_id,m.id,(SELECT COUNT(*) FROM joins j WHERE j.match_id=m.id) n FROM matches m WHERE m.st='open' ORDER BY m.id").all();
   return rows.map(r => {
     const need = size(r.mode) * 2, f = fill.find(x => x.contest_id === r.id && x.n < need), cnt = k => (st.find(x => x.contest_id === r.id && x.st === k) || { n: 0 }).n;
-    return { id: r.id, game: r.game, mode: r.mode, fee: r.fee, prize: r.prize, time: r.time, rounds: r.rounds, on: r.active, need, fill: f ? f.n : 0, open: cnt('open'), live: cnt('live'), done: cnt('done') };
+    return { id: r.id, game: r.game, mode: r.mode, fee: FREE_MODE ? 0 : r.fee, prize: r.prize, time: r.time, rounds: r.rounds, on: r.active, need, fill: f ? f.n : 0, open: cnt('open'), live: cnt('live'), done: cnt('done') };
   });
 }
 const getContest = async id => { const r = (await db.prepare('SELECT * FROM contests WHERE id=?').get(id)); if (!r) bad('Contest nahi mila', 404); return r; };
@@ -152,6 +154,10 @@ const vName = (v, l) => { const s = str(v, 60, l); if (!/^[A-Za-z][A-Za-z .'-]{1
 const acctNo = v => { const s = str(v, 30, 'Account number'); if (!/^\d{6,20}$/.test(s)) bad('Account number sirf 6-20 ank ka hona chahiye'); return s; };
 const ifscF = v => { const s = str(v, 20, 'IFSC').toUpperCase(); if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(s)) bad('IFSC sahi format me daalo (jaise SBIN0001234)'); return s; };
 const bankName = v => { const s = str(v, 60, 'Bank ka naam'); if (!/^[A-Za-z0-9 .&-]{2,60}$/.test(s)) bad('Bank ka naam sahi likho'); return s; };
+const getLimits = async () => { // deposit ki limit (admin set karta hai); 0 = koi limit nahi
+  const m = {}; for (const r of await db.prepare('SELECT k,v FROM settings').all()) m[r.k] = r.v;
+  return { min: Number(m.min_deposit) || MIN_DEPOSIT, max: Number(m.max_deposit) || 0, day: Number(m.day_deposit) || 0 };
+};
 const hashTok = t => crypto.createHash('sha256').update(t).digest('hex');
 const BASE_URL = (process.env.BASE_URL || ('http://localhost:' + PORT)).replace(/\/$/, '');
 const MAIL_MODE = process.env.SMTP_HOST ? 'smtp' : (process.env.EMAIL_MODE === 'console' ? 'console' : 'off');
@@ -178,6 +184,8 @@ app.use(helmet({ contentSecurityPolicy: { directives: {
   imgSrc: ["'self'", 'data:'], connectSrc: ["'self'"], objectSrc: ["'none'"], frameAncestors: ["'none'"] } } }));
 app.use(express.json({ limit: '1mb' }));
 app.use('/api', rateLimit({ windowMs: 60 * 1000, limit: 300, standardHeaders: true, legacyHeaders: false }));
+app.use(['/api/deposit', '/api/withdraw', '/api/claim', '/api/admin/deposits', '/api/admin/withdrawals', '/api/admin/pms'], (req, res, next) =>
+  FREE_MODE ? res.status(403).json({ error: 'Is free version me deposit, withdrawal aur payments band hain' }) : next());
 const authLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false, message: { error: 'Bahut attempts, thodi der baad try karo' } });
 
 const sign = u => jwt.sign({ id: u.id, role: u.role, v: u.pw ? u.pw.slice(-10) : '' }, JWT_SECRET, { expiresIn: '7d' });
@@ -250,7 +258,7 @@ app.post('/api/change-password', auth, wrap(async req => {
   return { msg: 'Password badal gaya' };
 }));
 
-app.get('/api/config', (req, res) => res.json({ admin: onAdminHost(req) }));
+app.get('/api/config', (req, res) => res.json({ admin: onAdminHost(req), free: FREE_MODE }));
 
 /* ---------- state (role ke hisaab se) ---------- */
 const promoOut = {
@@ -258,6 +266,11 @@ const promoOut = {
   popups: async () => (await db.prepare('SELECT id,t,m,b,link,fq,img,active "on" FROM popups ORDER BY id DESC').all()),
   offers: async () => (await db.prepare('SELECT id,t,d,code,bonus,exp,img,active "on" FROM offers ORDER BY id DESC').all())
 };
+const FREE_FAQ = [
+  { id: -1, q: 'Kya ye free hai?', kw: 'free, paise, entry, fee, charge, deposit', a: 'Haan, yahan khelne ke liye koi deposit ya entry fee nahi hai. Register karo, contest me join karo aur khelo.', on: 1 },
+  { id: -2, q: 'Prize ya inaam kaise milta hai?', kw: 'prize, inaam, reward, winner, jeet, jeetne', a: 'Jin contests me sponsor ka prize hota hai, uska elaan admin karta hai aur winner ko alag se bataya jata hai. App ke andar koi paisa ya coins nahi chalte.', on: 1 },
+  { id: -3, q: 'Fee wapas kyun nahi milti / refund?', kw: 'refund, wapas, fee wapas, cancel', a: 'Yahan koi fee hoti hi nahi, isliye refund ka sawal nahi. Match cancel ho jaye to bas naya match join karo.', on: 1 }
+];
 async function loadTickets(where, params, withEmail) {
   const rows = (await db.prepare('SELECT t.id,t.category cat,t.status st,t.created ts,t.updated upd,t.user_unread uu,u.email e FROM tickets t JOIN users u ON u.id=t.user_id ' + where + ' ORDER BY t.id DESC LIMIT 300').all(...params));
   if (!rows.length) return rows;
@@ -271,6 +284,7 @@ async function loadTickets(where, params, withEmail) {
 app.get('/api/state', auth, wrap(async req => {
   const u = req.user, S = {};
   S.pms = (await db.prepare('SELECT id,name,type,detail,holder,acc,ifsc,bank,active "on" FROM pms').all());
+  S.limits = await getLimits();
   S.faq = (await db.prepare('SELECT id,q,kw,a,active "on" FROM faq ORDER BY id').all());
   S.banners = await promoOut.banners(); S.popups = await promoOut.popups(); S.offers = await promoOut.offers();
   if (u.role === 'agent') {
@@ -283,7 +297,7 @@ app.get('/api/state', auth, wrap(async req => {
     S.contests = await contestList(false);
     S.matches = (await db.prepare(MATCH_SQL + ' ORDER BY m.id DESC LIMIT 500').all()).map(matchRow);
     S.joins = (await db.prepare('SELECT j.id,j.match_id m,u.email e,j.team t,j.nm,j.gid,j.added,j.ts FROM joins j JOIN users u ON u.id=j.user_id WHERE j.match_id IS NOT NULL ORDER BY j.id').all());
-    S.deps = (await db.prepare('SELECT d.id,u.email e,d.amount a,d.method m,d.mid,d.mode,d.utr r,d.st,d.ts,d.done FROM deposits d JOIN users u ON u.id=d.user_id ORDER BY d.id DESC').all());
+    S.deps = (await db.prepare('SELECT d.id,u.email e,d.amount a,d.req,d.note,d.method m,d.mid,d.mode,d.utr r,d.st,d.ts,d.done FROM deposits d JOIN users u ON u.id=d.user_id ORDER BY d.id DESC').all());
     S.wds = (await db.prepare('SELECT w.id,u.email e,w.amount a,w.details d,w.mode,w.channel,w.st,w.utr,w.ts,w.done FROM withdrawals w JOIN users u ON u.id=w.user_id ORDER BY w.id DESC').all());
     S.tx = (await db.prepare('SELECT u.email e,t.text t,t.amount a,t.ts FROM txs t JOIN users u ON u.id=t.user_id ORDER BY t.id DESC LIMIT 3000').all());
     S.tickets = await loadTickets('', [], true);
@@ -305,7 +319,7 @@ app.get('/api/state', auth, wrap(async req => {
   S.deps = (await db.prepare('SELECT id,amount a,method m,mode,utr r,st,ts,done FROM deposits WHERE user_id=? ORDER BY id DESC').all(u.id)).map(d => ({ ...d, e: u.email }));
   S.wds = (await db.prepare('SELECT id,amount a,details d,mode,st,utr,ts,done FROM withdrawals WHERE user_id=? ORDER BY id DESC').all(u.id)).map(d => ({ ...d, e: u.email }));
   S.tx = (await db.prepare('SELECT text t,amount a,ts FROM txs WHERE user_id=? ORDER BY id DESC LIMIT 500').all(u.id)).map(t => ({ ...t, e: u.email }));
-  S.pms = S.pms.filter(x => x.on); S.faq = S.faq.filter(x => x.on); S.banners = S.banners.filter(x => x.on); S.popups = S.popups.filter(x => x.on); S.offers = S.offers.filter(x => x.on);
+  S.pms = S.pms.filter(x => x.on); S.faq = S.faq.filter(x => x.on); if (FREE_MODE) S.faq = FREE_FAQ.concat(S.faq.filter(x => !/deposit|withdraw|utr|offer|bonus|fee|coins|recharge|paisa|prize|refund|inaam/i.test(x.q + ' ' + x.kw))); S.banners = S.banners.filter(x => x.on); S.popups = S.popups.filter(x => x.on); S.offers = S.offers.filter(x => x.on);
   const got = new Set((await db.prepare('SELECT offer_id FROM claims WHERE user_id=?').all(u.id)).map(r => r.offer_id));
   S.offers.forEach(o => { o.claimed = got.has(o.id) ? [u.email] : []; });
   const seen = (await db.prepare('SELECT popup_id FROM popup_seen WHERE user_id=?').all(u.id)).map(r => r.popup_id);
@@ -326,9 +340,9 @@ app.post('/api/join', auth, wrap(tx(async req => { // user contest me join karta
   const tc = await db.prepare('SELECT team,COUNT(*) n FROM joins WHERE match_id=? GROUP BY team').all(m.id);
   const nA = (tc.find(x => x.team === 'A') || { n: 0 }).n, nB = (tc.find(x => x.team === 'B') || { n: 0 }).n, half = need / 2;
   const team = nA >= half ? 'B' : nB >= half ? 'A' : nA <= nB ? 'A' : 'B';
-  if ((await db.prepare('UPDATE users SET coins=coins-? WHERE id=? AND coins>=?').run(c.fee, u.id, c.fee)).changes === 0) bad('Coins kam hain - pehle deposit karo');
+  if (!FREE_MODE && (await db.prepare('UPDATE users SET coins=coins-? WHERE id=? AND coins>=?').run(c.fee, u.id, c.fee)).changes === 0) bad('Coins kam hain - pehle deposit karo');
   await db.prepare('INSERT INTO joins(contest_id,match_id,user_id,team,nm,gid,ts) VALUES(?,?,?,?,?,?,?)').run(c.id, m.id, u.id, team, nm, gid, Date.now());
-  await addTx(u.id, 'Join fee - ' + c.game + ' ' + c.mode + ' (Match #' + m.id + ')', -c.fee);
+  if (!FREE_MODE) await addTx(u.id, 'Join fee - ' + c.game + ' ' + c.mode + ' (Match #' + m.id + ')', -c.fee);
   const filled = m.n + 1;
   return { msg: filled >= need ? 'Match #' + m.id + ' poora bhar gaya! Room ID agent dega.' : 'Match #' + m.id + ' me join ho gaye (' + filled + '/' + need + ' players). Baaki players ka wait.' };
 })));
@@ -336,11 +350,17 @@ app.post('/api/matches/:id/leave', auth, wrap(tx(async req => { // match shuru h
   const m = await getMatch(req.params.id), j = await db.prepare('SELECT id FROM joins WHERE match_id=? AND user_id=?').get(m.id, req.user.id);
   if (!j) bad('Aap is match me nahi ho', 404); if (m.st !== 'open') bad('Match shuru ho chuka hai, ab nahi chhod sakte');
   await db.prepare('DELETE FROM joins WHERE id=?').run(j.id);
-  await credit(req.user.id, m.fee); await addTx(req.user.id, 'Refund - match chhoda (Match #' + m.id + ')', m.fee);
-  return { msg: 'Match chhod diya, fee wapas mil gayi' };
+  if (!FREE_MODE) { await credit(req.user.id, m.fee); await addTx(req.user.id, 'Refund - match chhoda (Match #' + m.id + ')', m.fee); }
+  return { msg: FREE_MODE ? 'Match chhod diya' : 'Match chhod diya, fee wapas mil gayi' };
 })));
 app.post('/api/deposit', auth, wrap(async req => {
-  const amount = int(req.body.amount, MIN_DEPOSIT, 1000000, 'Amount');
+  const L = await getLimits(), amount = int(req.body.amount, 1, 100000000, 'Amount');
+  if (amount < L.min) bad('Minimum deposit ' + L.min + ' coins hai');
+  if (L.max && amount > L.max) bad('Ek baar me maximum ' + L.max + ' coins deposit kar sakte ho');
+  if (L.day) {
+    const used = (await db.prepare("SELECT COALESCE(SUM(amount),0) n FROM deposits WHERE user_id=? AND ts>? AND st!='rejected'").get(req.user.id, Date.now() - 24 * 3600 * 1000)).n;
+    if (used + amount > L.day) bad('Roz ki deposit limit ' + L.day + ' coins hai (pichle 24 ghante me aapne ' + used + ' deposit kiya)');
+  }
   const mode = ['upi', 'qr', 'bank'].includes(req.body.mode) ? req.body.mode : bad('Deposit ka tareeka chuno');
   const pm = (await db.prepare('SELECT * FROM pms WHERE id=? AND active=1').get(Number(req.body.method) || 0));
   if (!pm || (mode === 'bank') !== (pm.type === 'bank')) bad('Payment method galat hai');
@@ -389,7 +409,7 @@ app.post('/api/admin/contests', ...A, wrap(async req => { // contest ek baar ban
   if (!['Free Fire', 'BGMI', 'PUBG'].includes(b.game)) bad('Game galat hai');
   if (!['1v1', '2v2', '4v4'].includes(b.mode)) bad('Mode galat hai');
   await db.prepare('INSERT INTO contests(game,mode,fee,prize,time,rounds,created,active) VALUES(?,?,?,?,?,?,?,1)')
-    .run(b.game, b.mode, int(b.fee, 0, 100000, 'Fee'), int(b.prize, 1, 10000000, 'Prize'), str(b.time, 40, 'Time', false) || 'TBA', int(b.rounds || 1, 1, 15, 'Rounds'), Date.now());
+    .run(b.game, b.mode, FREE_MODE ? 0 : int(b.fee, 0, 100000, 'Fee'), int(b.prize, 1, 10000000, 'Prize'), str(b.time, 40, 'Time', false) || 'TBA', int(b.rounds || 1, 1, 15, 'Rounds'), Date.now());
   return { msg: 'Contest ban gaya. Ab users join karenge to matches apne aap banenge.' };
 }));
 app.post('/api/admin/contests/:id/active', ...A, wrap(async req => {
@@ -413,6 +433,7 @@ app.post('/api/admin/matches/:id/rounds', ...A, wrap(async req => {
 const finish = async (m, team) => {
   const mem = await db.prepare('SELECT user_id FROM joins WHERE match_id=? AND team=?').all(m.id, team);
   if (!mem.length) bad('Us team me koi member nahi');
+  if (FREE_MODE) { await db.prepare("UPDATE matches SET st='done',win=? WHERE id=?").run(team, m.id); return 'Match #' + m.id + ': Team ' + team + ' winner. Prize sponsor/admin ki taraf se alag se diya jayega.'; }
   const each = Math.floor(m.prize / mem.length);
   for (const x of mem) { await credit(x.user_id, each); await addTx(x.user_id, 'Prize - ' + m.game + ' ' + m.mode + ' (Match #' + m.id + ')', each); }
   await db.prepare("UPDATE matches SET st='done',win=? WHERE id=?").run(team, m.id);
@@ -445,7 +466,7 @@ app.post('/api/admin/matches/:id/undo', ...A, wrap(tx(async req => {
 })));
 app.post('/api/admin/matches/:id/cancel', ...A, wrap(tx(async req => {
   const m = await getMatch(req.params.id); if (m.st !== 'open' && m.st !== 'live') bad('Ye match cancel nahi ho sakta');
-  for (const j of await db.prepare('SELECT user_id FROM joins WHERE match_id=?').all(m.id)) { await credit(j.user_id, m.fee); await addTx(j.user_id, 'Refund - match cancelled (Match #' + m.id + ')', m.fee); }
+  for (const j of FREE_MODE ? [] : await db.prepare('SELECT user_id FROM joins WHERE match_id=?').all(m.id)) { await credit(j.user_id, m.fee); await addTx(j.user_id, 'Refund - match cancelled (Match #' + m.id + ')', m.fee); }
   await db.prepare("UPDATE matches SET st='cancelled' WHERE id=?").run(m.id);
   return { msg: 'Match #' + m.id + ' cancel, fees refund' };
 })));
@@ -453,7 +474,14 @@ app.post('/api/admin/matches/:id/cancel', ...A, wrap(tx(async req => {
 app.post('/api/admin/deposits/:id/:act', ...A, wrap(tx(async req => {
   const d = (await db.prepare('SELECT * FROM deposits WHERE id=?').get(req.params.id));
   if (!d) bad('Request nahi mili', 404); if (d.st !== 'pending') bad('Ye request pehle hi process ho chuki hai', 409);
-  if (req.params.act === 'approve') { await credit(d.user_id, d.amount); await addTx(d.user_id, 'Deposit approved', d.amount); (await db.prepare("UPDATE deposits SET st='approved',done=? WHERE id=?").run(Date.now(), d.id)); }
+  if (req.params.act === 'approve') { // admin chahe to request se alag coins add kar sakta hai (wajah/note ke saath)
+    const raw = req.body.amount, amt = (raw === undefined || raw === null || raw === '') ? d.amount : int(raw, 1, 100000000, 'Coins');
+    const note = str(req.body.note, 200, 'Note', false);
+    if (amt !== d.amount && note.length < 3) bad('Coins request se alag hain, isliye wajah (note) likhna zaroori hai');
+    await credit(d.user_id, amt);
+    await addTx(d.user_id, 'Deposit approved' + (amt !== d.amount ? ' (request ' + d.amount + ' coins ki thi)' : ''), amt);
+    await db.prepare("UPDATE deposits SET st='approved',done=?,amount=?,req=?,note=? WHERE id=?").run(Date.now(), amt, d.amount, note, d.id);
+  }
   else if (req.params.act === 'reject') (await db.prepare("UPDATE deposits SET st='rejected',done=? WHERE id=?").run(Date.now(), d.id));
   else bad('Galat action');
 })));
@@ -477,6 +505,13 @@ app.post('/api/admin/pms', ...A, wrap(async req => {
     (await db.prepare("INSERT INTO pms(name,type,detail,holder) VALUES(?,'upi',?,?)").run(name, upi, holder));
   }
   return { msg: 'Payment method add ho gaya' };
+}));
+app.post('/api/admin/limits', ...A, wrap(async req => {
+  const mn = int(req.body.min, 1, 100000000, 'Minimum'), mx = int(req.body.max || 0, 0, 100000000, 'Maximum'), dy = int(req.body.day || 0, 0, 1000000000, 'Roz ki limit');
+  if (mx && mx < mn) bad('Maximum, minimum se chhota nahi ho sakta');
+  if (dy && dy < (mx || mn)) bad('Roz ki limit ek baar ki limit se chhoti nahi ho sakti');
+  for (const [k, v] of [['min_deposit', mn], ['max_deposit', mx], ['day_deposit', dy]]) await db.prepare('INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').run(k, String(v));
+  return { msg: 'Deposit limit save ho gayi' };
 }));
 app.post('/api/admin/pms/:id/toggle', ...A, wrap(async req => { (await db.prepare('UPDATE pms SET active=1-active WHERE id=?').run(req.params.id)); }));
 app.delete('/api/admin/pms/:id', ...A, wrap(async req => { (await db.prepare('DELETE FROM pms WHERE id=?').run(req.params.id)); }));
@@ -522,7 +557,7 @@ app.post('/api/admin/agents/:id/block', ...A, wrap(async req => {
 }));
 
 /* ---------- customer support tickets ---------- */
-const TCAT = ['Deposit pending', 'Withdrawal nahi mila', 'Match / Result', 'Other'];
+const TCAT = FREE_MODE ? ['Match / Result', 'Account / Login', 'Other'] : ['Deposit pending', 'Withdrawal nahi mila', 'Match / Result', 'Other'];
 const ago = ts => { const m = Math.round((Date.now() - ts) / 60000); return m < 60 ? m + ' minute' : m < 1440 ? Math.round(m / 60) + ' ghante' : Math.round(m / 1440) + ' din'; };
 async function botNote(cat, uid) {
   const head = 'Aapki request admin ko mil gayi hai. ';
