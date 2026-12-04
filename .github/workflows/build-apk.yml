@@ -15,7 +15,7 @@ jobs:
           APP_URL: ${{ vars.APP_URL }}
           APP_NAME: ${{ vars.APP_NAME }}
         run: |
-          node scripts/make-config.js
+          node ../scripts/make-config.js
           npm install
           npx cap add android
           npx cap sync android
