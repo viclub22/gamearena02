@@ -139,7 +139,7 @@ function authBase(){return `<div class="hero"><div class="hv"><span class="ha">T
  ${mode==="reg"?'<input id="n" placeholder="Aapka naam">':""}<input id="e" placeholder="Gmail ya Agent ID" autocapitalize="none">
  <input id="p" type="password" placeholder="Password"><button class="p" style="width:100%" onclick="${mode==="reg"?"reg()":"login()"}">${mode==="reg"?"Register":"Login"}</button></div></div>`}
 function R(){const a=$("app"),k=document.activeElement&&document.activeElement.id,vals={};a.querySelectorAll("input,select,textarea").forEach(i=>{if(i.id)vals[i.id]=i.value});
- a.innerHTML=(msg?`<div class="c" style="border-color:var(--ac)">${esc(msg)}</div>`:"")+(!me?authView():me==="admin"?adminView():me==="agent"?agentView():usr(me)?userView()+popupHtml():authView())+`<div class="note">${FREE?"Free e-sports community. Game ke rules ka dhyan rakhein.":"Sabhi payments admin verify karta hai. Game ke rules aur local kanoon ka dhyan rakhein."}</div>`;
+ a.innerHTML=appBar()+(msg?`<div class="c" style="border-color:var(--ac)">${esc(msg)}</div>`:"")+(!me?authView():me==="admin"?adminView():me==="agent"?agentView():usr(me)?userView()+popupHtml():authView())+`<div class="note">${FREE?"Free e-sports community. Game ke rules ka dhyan rakhein.":"Sabhi payments admin verify karta hai. Game ke rules aur local kanoon ka dhyan rakhein."}</div>`;
  for(const i in vals){const el=$(i);if(el&&el.tagName!=="SELECT"||el&&vals[i])el.value=vals[i]}
  const bn=$("bnr");if(bn)bn.scrollLeft=bnPos;if(k&&$(k))$(k).focus()}const blank=()=>({users:[],contests:[],matches:[],joins:[],deps:[],wds:[],tx:[],pms:[],banners:[],popups:[],offers:[]});
 let S=blank(),me="",tab="",mode="login",msg="",jf=0,tok="";
@@ -187,9 +187,9 @@ function undoROld(id){if(!confirm("Aakhri round ka result hatana hai?"))return;r
 (async()=>{const m=location.hash.match(/^#(verify|reset)=([A-Za-z0-9_-]+)$/);if(!m)return;history.replaceState(null,"",location.pathname);
  if(m[1]==="reset"){setTok("");me="";S=blank();rtok=m[2];mode="reset";R()}
  else{try{const r=await api("POST","/api/verify",{token:m[2]});say(r.msg)}catch(e){say(e.message)}}})();
-let ADM=false,FREE=false;
+let ADM=false,FREE=false,APKURL="";
 function authAdminV(){return `<div style="max-width:380px;margin:80px auto"><h1 style="font-size:44px">\ud83d\udee0 Admin Login</h1><div class="c"><input id="e" placeholder="Admin Gmail ya Agent ID" autocapitalize="none"><input id="p" type="password" placeholder="Password"><button class="p" style="width:100%" onclick="login()">Login</button></div></div>`}
-fetch("/api/config").then(r=>r.json()).then(c=>{ADM=!!c.admin;FREE=!!c.free;if(FREE)document.body.classList.add("free");R()}).catch(()=>{});
+fetch("/api/config").then(r=>r.json()).then(c=>{ADM=!!c.admin;FREE=!!c.free;APKURL=c.apk||"";if(FREE)document.body.classList.add("free");R()}).catch(()=>{});
 
 const SUPCATS={"Deposit":"Deposit approve hone me thoda samay lagta hai. Pehle check karo ki payment ho chuka hai aur UTR sahi likha hai. Galat ya pehle use hua UTR reject ho jata hai.","Withdrawal":"Withdrawal ki request admin check karke manually pay karta hai, isme kuch ghante lag sakte hain. Reject hone par coins wapas aa jaate hain.","Contest / Match":"Room ID aur Password contest live hone par My Matches me dikhta hai. Round ka result sirf admin decide karta hai.","Account / Login":"Password bhool gaye ho to login page par 'Password bhool gaye?' use karo. Password badalna ho to Account tab kholo.","Other":"Apna issue neeche likhkar bhejo, admin jald reply karega."};
 let sCat="Deposit",mrBusy=false,sf="open";
@@ -345,6 +345,9 @@ function pmAdmin(){return limitsCard()+pmAdminOld()}
 
 function depAdmin(){return S.deps.map(d=>`<div class="c"><b>${esc(d.e)}</b> \u2013 ${d.st==="approved"&&d.req&&d.req!==d.a?"request "+d.req+" \u2192 credit "+d.a:d.a} coins via ${esc(d.m)} <span class="tag">${d.mode==="bank"?"Bank":d.mode==="qr"?"QR":"UPI"}</span><div class="m">UTR: ${esc(d.r)} \u2022 ${esc(d.d)} \u2022 ${d.st}${d.note?" \u2022 Note: "+esc(d.note):""}</div>${d.st==="pending"?`<label class="m">Kitne coins add karne hain<input id="da${d.id}" type="number" min="1" value="${d.a}"></label><input id="dn${d.id}" placeholder="Note (coins request se alag ho to zaroori)"><div class="row"><button class="g" onclick="dAct(${d.id},1)">Approve</button><button class="r" onclick="dAct(${d.id},0)">Reject</button></div>`:""}</div>`).join("")||"<p class=m>Koi deposit request nahi.</p>"}
 function dAct(id,ok){return act("POST","/api/admin/deposits/"+id+"/"+(ok?"approve":"reject"),{amount:V("da"+id),note:V("dn"+id)},ok?"Deposit approve ho gaya":"Deposit reject ho gaya")}
+
+function appBar(){if(!APKURL||ADM||me==="admin"||me==="agent")return"";const ua=navigator.userAgent;if(/GameArenaApp/.test(ua)||/iPhone|iPad|iPod/i.test(ua))return"";try{if(sessionStorage.getItem("apkx"))return""}catch(e){}
+ return `<div class="c" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 12px"><span>\ud83d\udcf1 Hamari Android app download karo</span><span class="row" style="flex-wrap:nowrap"><a href="${esc(APKURL)}" download style="display:inline-block;padding:8px 14px;border-radius:8px;background:linear-gradient(135deg,#ffb02e,#ff6a1f);color:#1a0b00;font-weight:700;text-decoration:none">Download</a><button onclick="try{sessionStorage.setItem('apkx','1')}catch(e){}R()" aria-label="Band karo">\u2715</button></span></div>`}
 window.addEventListener("focus",load);
 setInterval(()=>{const a=document.activeElement;if(tok&&!document.hidden&&!(a&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)))load()},45000);
 R();load();

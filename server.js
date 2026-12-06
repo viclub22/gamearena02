@@ -258,7 +258,8 @@ app.post('/api/change-password', auth, wrap(async req => {
   return { msg: 'Password badal gaya' };
 }));
 
-app.get('/api/config', (req, res) => res.json({ admin: onAdminHost(req), free: FREE_MODE }));
+app.get('/api/config', (req, res) => res.json({ admin: onAdminHost(req), free: FREE_MODE,
+  apk: (!onAdminHost(req) && (/^https:/.test(APK_URL) || require('fs').existsSync(path.join(__dirname, 'public', 'GameArena.apk')))) ? APK_URL : '' }));
 
 /* ---------- state (role ke hisaab se) ---------- */
 const promoOut = {
