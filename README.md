@@ -48,6 +48,52 @@ Local testing ke liye `DATABASE_URL` na do, tab `data.db` file me chalta hai.
 - **Docker / Render:** `Dockerfile` aur `render.yaml` diye hain.
 - Test scripts: `test/smoke.sh` (poora flow) aur `test/extras.sh` (email, block, undo, audit; server `EMAIL_MODE=console REQUIRE_EMAIL_VERIFY=1` ke saath).
 
+- Contests page ke upar active **banners apne aap scroll** hote rehte hain (har 4 second me agla). User haath se chhoone ya swipe karne par 8 second ruk jata hai.
+
+## Activity aur Traffic (admin)
+- **Activity tab:** users ki activity ek jagah (time ke hisaab se): register, login, galat password (login fail), contest join, match chhoda, deposit/withdrawal request, support ticket, password badla. Har event ke saath **IP aur device** (jaise "Android • Chrome", "App (Android)") dikhta hai. Filter aur date range hai. Ek hi IP se 3 ya zyada accounts register/login hon to upar **warning** aati hai (jaanch ka sanket, galat bhi ho sakta hai). Kisi user ki "History dekho" me us user ki login/IP activity alag se dikhti hai. Events 180 din baad apne aap hat jaate hain.
+- **Traffic tab:** website par kitne visitors aaye (aaj, 7/30/90 din), din-wise visitors aur page views, kaun si screen kitni dekhi gayi (login, register, contests, matches, wallet, support, app download button), aur device (Android/iPhone/Windows/App). Visitor sirf ek anjaan random ID hai (naam ya IP save nahi hota). Admin/agent ki visits ginti me nahi aati. 90 din baad purana data hat jaata hai.
+- Agar Cloudflare site ke aage laga hai to asli IP ke liye Render me `TRUST_CF=1` daalo.
+- Privacy: IP aur device record karte ho to apni site par privacy policy me ye likho (DPDP Act ke liye lawyer se poochho).
+- Test: `bash test/activity.sh`.
+
+## Website par "App download" option
+Jab `public/GameArena.apk` file repo me ho (ya `APK_URL` https link set ho), user website ke upar ek bar dikhta hai: "Hamari Android app download karo" + **Download** button (login page par bhi aur login ke baad bhi). Ye bar iPhone par, app ke andar, aur admin address par nahi dikhta. User ✕ dabakar band kar sakta hai (us session ke liye). APK file na ho to bar nahi dikhta.
+
+## Deposit approve karte time coins khud tay karna
+Admin ke **Deposits** page par har pending request me "Kitne coins add karne hain" ka box hai (shuru me user ne jo amount bheja wahi bhara hota hai). Admin chahe to amount badal sakta hai (jaise user ne 500 likha par 450 hi bheje). Amount request se alag ho to **note (wajah) likhna zaroori** hai. Jo amount add hua wahi user ki history, dashboard aur channel hisab me ginta hai, aur admin ko "request 500 → credit 450" aur note dikhta hai. Test: `bash test/depapprove.sh`.
+
+## Deposit limit (admin set karta hai)
+Admin ke **Payment Methods** page ke upar **Deposit limit** card hai: minimum deposit, ek baar me maximum, aur roz ka maximum per user (pichle 24 ghante ka hisaab, reject hui request ginti me nahi aati). 0 ka matlab koi limit nahi (minimum kam se kam 1). Users ko Wallet me deposit box ke upar limit likhi dikhti hai, aur server par bhi lagu hoti hai. Test: `bash test/limits.sh`.
+
+## FREE_MODE (free e-sports community, bina deposit/fee/coins)
+Environment me `FREE_MODE=1` daalne par platform free e-sports community ban jaata hai:
+- Deposit, withdrawal, payment methods, offers aur coins **band** (server par bhi 403 deta hai, sirf chhupa nahi hai).
+- Contest ki **entry fee hamesha 0**; users bina paise ke join karte hain. Wallet aur Offers tab nahi dikhte.
+- Match jeetne par app me **koi coins credit nahi hote**. Winner record hota hai; "Sponsor prize" (agar ho) admin/sponsor alag se deta hai, app ke bahar.
+- Support bot me paise wali categories aur FAQ nahi aate; free wale jawab aate hain.
+- `FREE_MODE` na do to purana paid version chalta hai. Dhyan: kaun sa version kanoonan sahi hai, ye lawyer se tay karwao.
+- Test: `FREE_MODE=1` ke saath server chalao aur `bash test/freemode.sh`.
+
+## Contest aur Matches (apne aap matchmaking)
+- **Admin contest sirf ek baar banata hai** (game, mode 1v1/2v2/4v4, fee, prize, rounds). Wo sabhi users ko dikhta rehta hai.
+- **User join karta hai** (apna game name aur ID daalkar). System khud user ko ek **Match** me daalta hai aur team (A/B) deta hai. Match poora bharte hi naya match shuru ho jaata hai. Jaise 1v1 me 10 users join karein to 5 matches ban jaate hain, har match ki apni **Match ID**.
+- **Agent/admin ko matches dikhte hain** (Pending: players ka wait ya poora bhar gaya, Live, Finished), har match par **Match #ID** likha hota hai. Jis match ka score hai usi me Room ID/Password, players ko ✅ mark, round winner aur match winner dala jata hai.
+- Room ID tabhi de sakte ho jab match poora bhar jaaye (1v1 me 2, 2v2 me 4, 4v4 me 8 players).
+- User match shuru hone se pehle **Match chhod sakta hai** (fee wapas). Ek contest me ek user ek waqt me ek hi match me rehta hai; match khatam hone ke baad dobara join kar sakta hai.
+- Admin contest ko **Band karo** kar sakta hai (naye users join nahi kar payenge, chalte matches khatam hote hain) aur dobara chalu kar sakta hai. Galat/adhoora match ko admin **Cancel** kar sakta hai (sabki fee wapas).
+- Purane database ke contests apne aap Matches me badal jaate hain (data nahi mitta).
+- Test: `bash test/matchmaking.sh`.
+
+## Agents (staff)
+Admin ke **Agents** tab me admin agent banata hai: **Agent ID aur password admin khud deta hai** (ID jaise `agent01`, a-z, 0-9, `_ . -`). Agent usi login page se (ya `admin.` address se, agar `ADMIN_HOST` laga hai) login karta hai aur use **Agent Panel** milta hai.
+- **Contest, fee, prize aur rounds sirf admin banata hai.** Agent ko Pending / Live / Finished **matches** dikhte hain, har ek par Match ID likha hota hai (kaam usi Match ID par hota hai).
+- **Agent kya karta hai:** match me **Room ID aur Password** deta hai (isse contest LIVE hota hai), jo players game room me add ho gaye unhe **✅ mark** karta hai (user ko My Matches me apne naam ke saath ✅ dikhta hai), **round ka winner / score** dalta hai, galat round undo karta hai, aur match ka winner declare karta hai (prize coins turant winning team ko jaate hain).
+- **Agent kya nahi kar sakta:** contest banana, fee/prize/rounds badalna, contest cancel, deposit/withdrawal, payment methods, users ki list ya Gmail, banners/offers, support, naye agent banana. Agent ko players ke naam aur game ID dikhte hain, Gmail nahi.
+- Admin agent ka password badal sakta hai (purana login turant band) ya use block kar sakta hai.
+- Admin ke **Audit** tab me har kaam ke saath likha aata hai ki kisne kiya (`admin` ya `agent:agent01`). Password audit me kabhi save nahi hota.
+- Dhyan: winner declare hone par prize payout hota hai, isliye agent par bharosa wale ko hi do. Test: `bash test/agents.sh`.
+
 ## Payments: UPI, QR, Account details + channel hisab
 - **Admin > Payment Methods:** admin UPI ID (QR apne aap banta hai) ya Bank account (naam, account no, IFSC, bank) add karta hai. Method ko "Band karo" se hata sakte ho (delete nahi, taaki purana hisab na bigde).
 - **User deposit me 3 option:** UPI ID, QR Code, Account Details. User jis par chahe payment kare, phir Amount aur UTR daalkar request bhejta hai (ek UTR sirf ek baar). Copy ke buttons bhi hain.

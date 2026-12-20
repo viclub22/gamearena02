@@ -59,6 +59,11 @@ CREATE TABLE IF NOT EXISTS ticket_msgs(id INTEGER PRIMARY KEY, ticket_id INTEGER
 for (const c of ['blocked INTEGER DEFAULT 0', 'verified INTEGER DEFAULT 1', 'vtok TEXT', 'vexp INTEGER', 'rtok TEXT', 'rexp INTEGER']) { try { await db.exec('ALTER TABLE users ADD COLUMN ' + c); } catch (e) { /* already there */ } }
 await db.exec('CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts INTEGER, action TEXT, detail TEXT)');
   await db.exec('CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)');
+  await db.exec('CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY, ts INTEGER, user_id INTEGER, email TEXT, kind TEXT, detail TEXT, ip TEXT, dev TEXT)');
+  await db.exec('CREATE TABLE IF NOT EXISTS visits(ts INTEGER, day TEXT, vid TEXT, screen TEXT, dev TEXT)');
+  await db.exec('CREATE INDEX IF NOT EXISTS visits_ts ON visits(ts)');
+  const purge = async () => { try { await db.prepare('DELETE FROM visits WHERE ts<?').run(Date.now() - 90 * 864e5); await db.prepare('DELETE FROM activity WHERE ts<?').run(Date.now() - 180 * 864e5); } catch (e) { /* ignore */ } };
+  await purge(); setInterval(purge, 6 * 3600 * 1000).unref();
   try { await db.exec('ALTER TABLE audit ADD COLUMN actor TEXT'); } catch (e) { /* already there */ }
   try { await db.exec('ALTER TABLE joins ADD COLUMN added INTEGER DEFAULT 0'); } catch (e) { /* already there */ }
   try { await db.exec('ALTER TABLE joins ADD COLUMN match_id INTEGER'); } catch (e) { /* already there */ }
@@ -158,6 +163,17 @@ const getLimits = async () => { // deposit ki limit (admin set karta hai); 0 = k
   const m = {}; for (const r of await db.prepare('SELECT k,v FROM settings').all()) m[r.k] = r.v;
   return { min: Number(m.min_deposit) || MIN_DEPOSIT, max: Number(m.max_deposit) || 0, day: Number(m.day_deposit) || 0 };
 };
+const devOf = ua => { // user-agent se chhota sa "device • browser"
+  ua = String(ua || ''); if (/GameArenaApp/.test(ua)) return 'App (Android)';
+  const os = /iPhone|iPad|iPod/.test(ua) ? 'iPhone/iPad' : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows' : /Mac OS X/.test(ua) ? 'Mac' : /Linux/.test(ua) ? 'Linux' : 'Other';
+  const br = /Edg\//.test(ua) ? 'Edge' : /OPR\/|Opera/.test(ua) ? 'Opera' : /Chrome\//.test(ua) ? 'Chrome' : /Firefox\//.test(ua) ? 'Firefox' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
+  return os + ' \u2022 ' + br;
+};
+const ipOf = req => (process.env.TRUST_CF === '1' && req.headers['cf-connecting-ip']) || req.ip || '';
+const istDay = () => new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+const logAct = async (req, kind, detail, uid, email) => { // kisi ki activity ka record (galti se request na tute isliye try/catch)
+  try { await db.prepare('INSERT INTO activity(ts,user_id,email,kind,detail,ip,dev) VALUES(?,?,?,?,?,?,?)').run(Date.now(), uid || null, email || '', kind, String(detail || '').slice(0, 200), ipOf(req), devOf(req.headers['user-agent'])); } catch (e) { /* ignore */ }
+};
 const hashTok = t => crypto.createHash('sha256').update(t).digest('hex');
 const BASE_URL = (process.env.BASE_URL || ('http://localhost:' + PORT)).replace(/\/$/, '');
 const MAIL_MODE = process.env.SMTP_HOST ? 'smtp' : (process.env.EMAIL_MODE === 'console' ? 'console' : 'off');
@@ -213,6 +229,7 @@ app.post('/api/register', authLimit, wrap(async req => {
   if (pw.length < 6 || pw.length > 72) bad('Password 6 se 72 character ka ho');
   if (email === ADMIN_EMAIL || (await db.prepare('SELECT 1 FROM users WHERE email=?').get(email))) bad('Ye Gmail pehle se registered hai', 409);
   const r = (await db.prepare('INSERT INTO users(email,name,pw,role,coins,created,verified) VALUES(?,?,?,?,0,?,?)').run(email, name, bcrypt.hashSync(pw, 10), 'user', Date.now(), REQUIRE_VERIFY ? 0 : 1));
+  await logAct(req, 'register', 'Naya account', r.lastInsertRowid, email);
   if (REQUIRE_VERIFY) { await sendVerify(r.lastInsertRowid, email); return { pending: true, msg: 'Verification link ' + email + ' par bhej diya gaya. Link kholo, phir login karo.' }; }
   return { token: sign({ id: r.lastInsertRowid, role: 'user' }), role: 'user', email };
 }));
@@ -220,9 +237,10 @@ app.post('/api/login', authLimit, wrap(async req => {
   const email = String(req.body.email || '').trim().toLowerCase();
   const u = (await db.prepare('SELECT * FROM users WHERE email=?').get(email));
   if (u && !hostOk(req, u.role)) bad('Gmail ya password galat hai', 401);
-  if (!u || !bcrypt.compareSync(String(req.body.password || ''), u.pw)) bad('Gmail ya password galat hai', 401);
+  if (!u || !bcrypt.compareSync(String(req.body.password || ''), u.pw)) { await logAct(req, 'login_fail', u ? 'Galat password' : 'Account nahi mila', u && u.id, email); bad('Gmail ya password galat hai', 401); }
   if (u.blocked && u.role !== 'admin') bad('Aapka account block hai', 403);
   if (u.role === 'user' && u.verified === 0) { await sendVerify(u.id, u.email); bad('Gmail verify nahi hui - naya verification link bhej diya gaya', 403); }
+  await logAct(req, 'login', u.role === 'user' ? 'Login' : 'Login (' + u.role + ')', u.id, u.email);
   return { token: sign(u), role: u.role, email: u.email };
 }));
 app.post('/api/forgot', authLimit, wrap(async req => {
@@ -241,6 +259,7 @@ app.post('/api/reset', authLimit, wrap(async req => {
   const u = (await db.prepare("SELECT id FROM users WHERE rtok=? AND rexp>? AND role='user'").get(hashTok(String(req.body.token || '')), Date.now()));
   if (!u) bad('Reset link galat ya expire ho gaya');
   (await db.prepare('UPDATE users SET pw=?,rtok=NULL,rexp=NULL WHERE id=?').run(bcrypt.hashSync(pw, 10), u.id));
+  await logAct(req, 'pwd', 'Password reset (email link se)', u.id, '');
   return { msg: 'Password badal gaya, ab login karo' };
 }));
 app.post('/api/verify', authLimit, wrap(async req => {
@@ -255,11 +274,21 @@ app.post('/api/change-password', auth, wrap(async req => {
   if (!bcrypt.compareSync(String(req.body.old || ''), u.pw)) bad('Purana password galat hai', 401);
   const pw = String(req.body.password || ''); if (pw.length < 6 || pw.length > 72) bad('Naya password 6 se 72 character ka ho');
   (await db.prepare('UPDATE users SET pw=? WHERE id=?').run(bcrypt.hashSync(pw, 10), u.id));
+  await logAct(req, 'pwd', 'Password badla (Account se)', u.id, u.email);
   return { msg: 'Password badal gaya' };
 }));
 
 app.get('/api/config', (req, res) => res.json({ admin: onAdminHost(req), free: FREE_MODE,
   apk: (!onAdminHost(req) && (/^https:/.test(APK_URL) || require('fs').existsSync(path.join(__dirname, 'public', 'GameArena.apk')))) ? APK_URL : '' }));
+
+/* ---------- website traffic (apna chhota analytics: koi IP/naam save nahi hota, sirf anjaan visitor id) ---------- */
+const SCREENS = ['login', 'register', 'forgot', 'contests', 'matches', 'wallet', 'offers', 'support', 'account', 'download'];
+const trackLimit = rateLimit({ windowMs: 60 * 1000, limit: 120, standardHeaders: true, legacyHeaders: false });
+app.post('/api/track', trackLimit, wrap(async req => {
+  const vid = String(req.body.vid || ''), screen = String(req.body.screen || '');
+  if (/^[a-z0-9]{8,32}$/.test(vid) && SCREENS.includes(screen)) await db.prepare('INSERT INTO visits(ts,day,vid,screen,dev) VALUES(?,?,?,?,?)').run(Date.now(), istDay(), vid, screen, devOf(req.headers['user-agent']));
+  return { ok: true };
+}));
 
 /* ---------- state (role ke hisaab se) ---------- */
 const promoOut = {
@@ -303,6 +332,7 @@ app.get('/api/state', auth, wrap(async req => {
     S.tx = (await db.prepare('SELECT u.email e,t.text t,t.amount a,t.ts FROM txs t JOIN users u ON u.id=t.user_id ORDER BY t.id DESC LIMIT 3000').all());
     S.tickets = await loadTickets('', [], true);
     S.agents = (await db.prepare("SELECT id,email e,name n,blocked,created ts FROM users WHERE role='agent' ORDER BY id DESC").all());
+    S.activity = (await db.prepare('SELECT a.id,a.ts,COALESCE(NULLIF(a.email,\'\'),u.email,\'\') e,a.kind k,a.detail d,a.ip,a.dev FROM activity a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id DESC LIMIT 500').all());
     S.audit = (await db.prepare('SELECT ts,action,detail,actor FROM audit ORDER BY id DESC LIMIT 300').all());
     const cl = (await db.prepare('SELECT c.offer_id,u.email FROM claims c JOIN users u ON u.id=c.user_id').all());
     S.offers.forEach(o => { o.claimed = cl.filter(c => c.offer_id === o.id).map(c => c.email); });
@@ -344,6 +374,7 @@ app.post('/api/join', auth, wrap(tx(async req => { // user contest me join karta
   if (!FREE_MODE && (await db.prepare('UPDATE users SET coins=coins-? WHERE id=? AND coins>=?').run(c.fee, u.id, c.fee)).changes === 0) bad('Coins kam hain - pehle deposit karo');
   await db.prepare('INSERT INTO joins(contest_id,match_id,user_id,team,nm,gid,ts) VALUES(?,?,?,?,?,?,?)').run(c.id, m.id, u.id, team, nm, gid, Date.now());
   if (!FREE_MODE) await addTx(u.id, 'Join fee - ' + c.game + ' ' + c.mode + ' (Match #' + m.id + ')', -c.fee);
+  await logAct(req, 'join', 'Contest #' + c.id + ' ' + c.game + ' ' + c.mode + ' -> Match #' + m.id + ' (Team ' + team + ')', u.id, u.email);
   const filled = m.n + 1;
   return { msg: filled >= need ? 'Match #' + m.id + ' poora bhar gaya! Room ID agent dega.' : 'Match #' + m.id + ' me join ho gaye (' + filled + '/' + need + ' players). Baaki players ka wait.' };
 })));
@@ -352,6 +383,7 @@ app.post('/api/matches/:id/leave', auth, wrap(tx(async req => { // match shuru h
   if (!j) bad('Aap is match me nahi ho', 404); if (m.st !== 'open') bad('Match shuru ho chuka hai, ab nahi chhod sakte');
   await db.prepare('DELETE FROM joins WHERE id=?').run(j.id);
   if (!FREE_MODE) { await credit(req.user.id, m.fee); await addTx(req.user.id, 'Refund - match chhoda (Match #' + m.id + ')', m.fee); }
+  await logAct(req, 'leave', 'Match #' + m.id + ' chhoda', req.user.id, req.user.email);
   return { msg: FREE_MODE ? 'Match chhod diya' : 'Match chhod diya, fee wapas mil gayi' };
 })));
 app.post('/api/deposit', auth, wrap(async req => {
@@ -369,6 +401,7 @@ app.post('/api/deposit', auth, wrap(async req => {
   if (!/^[A-Za-z0-9_-]{6,40}$/.test(utr)) bad('UTR sahi format me daalo (6-40 letters/numbers)');
   try { (await db.prepare('INSERT INTO deposits(user_id,amount,method,mid,mode,utr,ts) VALUES(?,?,?,?,?,?,?)').run(req.user.id, amount, pm.name, pm.id, mode, utr, Date.now())); }
   catch (e) { if (String(e.message).includes('UNIQUE')) bad('Ye UTR pehle se use ho chuka hai - sahi aur naya UTR daalo', 409); throw e; }
+  await logAct(req, 'deposit', amount + ' coins via ' + pm.name + ' (UTR ' + utr + ')', req.user.id, req.user.email);
   return { msg: 'Deposit request admin ko bhej di gayi' };
 }));
 app.post('/api/withdraw', auth, wrap(tx(async req => {
@@ -379,6 +412,7 @@ app.post('/api/withdraw', auth, wrap(tx(async req => {
   if ((await db.prepare('UPDATE users SET coins=coins-? WHERE id=? AND coins>=?').run(amount, req.user.id, amount)).changes === 0) bad('Itne coins nahi hain');
   (await db.prepare('INSERT INTO withdrawals(user_id,amount,details,mode,ts) VALUES(?,?,?,?,?)').run(req.user.id, amount, details, mode, Date.now()));
   await addTx(req.user.id, 'Withdrawal request', -amount);
+  await logAct(req, 'withdraw', amount + ' coins (' + mode.toUpperCase() + ')', req.user.id, req.user.email);
   return { msg: 'Withdrawal request bhej di gayi' };
 })));
 app.post('/api/claim/:id', auth, wrap(tx(async req => {
@@ -402,7 +436,7 @@ const staffGate = (req, res, next) => { // agent sirf contest banane aur score u
 const A = [auth, staffGate];
 app.use('/api/admin', ...A, (req, res, next) => { // har safal admin action ka log
   const oj = res.json.bind(res);
-  res.json = b => { if (res.statusCode < 400 && !req.originalUrl.endsWith('/read-all')) { const d = { ...req.body }; delete d.img; delete d.password; db.prepare('INSERT INTO audit(ts,action,detail,actor) VALUES(?,?,?,?)').run(Date.now(), req.method + ' ' + req.originalUrl.replace('/api/admin/', ''), JSON.stringify(d).slice(0, 300), req.user.role === 'admin' ? 'admin' : 'agent:' + req.user.email).catch(() => {}); } return oj(b); };
+  res.json = b => { if (res.statusCode < 400 && req.method !== 'GET' && !req.originalUrl.endsWith('/read-all')) { const d = { ...req.body }; delete d.img; delete d.password; db.prepare('INSERT INTO audit(ts,action,detail,actor) VALUES(?,?,?,?)').run(Date.now(), req.method + ' ' + req.originalUrl.replace('/api/admin/', ''), JSON.stringify(d).slice(0, 300), req.user.role === 'admin' ? 'admin' : 'agent:' + req.user.email).catch(() => {}); } return oj(b); };
   next();
 });
 app.post('/api/admin/contests', ...A, wrap(async req => { // contest ek baar banta hai, matches apne aap bante hain
@@ -507,6 +541,15 @@ app.post('/api/admin/pms', ...A, wrap(async req => {
   }
   return { msg: 'Payment method add ho gaya' };
 }));
+app.get('/api/admin/traffic', ...A, wrap(async req => {
+  const days = Math.min(90, Math.max(1, parseInt(req.query.days, 10) || 7)), since = Date.now() - days * 864e5;
+  const perDay = await db.prepare('SELECT day,COUNT(DISTINCT vid) v,COUNT(*) pv FROM visits WHERE ts>? GROUP BY day ORDER BY day DESC').all(since);
+  const screens = await db.prepare('SELECT screen,COUNT(*) pv,COUNT(DISTINCT vid) v FROM visits WHERE ts>? GROUP BY screen ORDER BY pv DESC').all(since);
+  const devs = await db.prepare('SELECT dev,COUNT(DISTINCT vid) v FROM visits WHERE ts>? GROUP BY dev ORDER BY v DESC').all(since);
+  const total = await db.prepare('SELECT COUNT(DISTINCT vid) v,COUNT(*) pv FROM visits WHERE ts>?').get(since);
+  const today = await db.prepare('SELECT COUNT(DISTINCT vid) v,COUNT(*) pv FROM visits WHERE day=?').get(istDay());
+  return { days, perDay, screens, devs, total, today };
+}));
 app.post('/api/admin/limits', ...A, wrap(async req => {
   const mn = int(req.body.min, 1, 100000000, 'Minimum'), mx = int(req.body.max || 0, 0, 100000000, 'Maximum'), dy = int(req.body.day || 0, 0, 1000000000, 'Roz ki limit');
   if (mx && mx < mn) bad('Maximum, minimum se chhota nahi ho sakta');
@@ -585,6 +628,7 @@ app.post('/api/tickets', auth, wrap(tx(async req => {
   const now = Date.now();
   const id = (await db.prepare("INSERT INTO tickets(user_id,category,status,created,updated,user_unread) VALUES(?,?,'open',?,?,0)").run(req.user.id, cat, now, now)).lastInsertRowid;
   await addMsg(id, 'user', text, now); await addMsg(id, 'bot', await botNote(cat, req.user.id), now + 1);
+  await logAct(req, 'ticket', 'Ticket #' + id + ' (' + cat + ')', req.user.id, req.user.email);
   return { msg: 'Aapki request admin ko bhej di gayi (Ticket #' + id + ')' };
 })));
 app.post('/api/tickets/read-all', auth, wrap(async req => { (await db.prepare('UPDATE tickets SET user_unread=0 WHERE user_id=?').run(req.user.id)); }));
